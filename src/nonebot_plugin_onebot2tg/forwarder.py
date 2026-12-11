@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO
 
+from PIL import Image
 from nonebot import logger, get_adapter
 from nonebot.rule import is_type
 from nonebot.drivers import Request
-from nonebot.plugin.on import on_command, on_message
+from nonebot.plugin.on import on_notice, on_command, on_message
 from nonebot.adapters.telegram import Bot as TGBot
+from nonebot_plugin_localstore import get_plugin_data_dir
 from nonebot.adapters.onebot.v11 import (
     Bot as OB11Bot,
 )
@@ -25,6 +28,9 @@ from nonebot.adapters.onebot.v11 import (
 from nonebot.adapters.onebot.v11 import (
     PrivateMessageEvent as OB11PrivateMessageEvent,
 )
+from nonebot.adapters.onebot.v11 import (
+    GroupRecallNoticeEvent as OB11GroupRecallNoticeEvent,
+)
 from nonebot.adapters.telegram.event import MessageEvent as TGMessageEvent
 from nonebot.adapters.telegram.message import (
     File,
@@ -35,12 +41,15 @@ from nonebot.adapters.telegram.message import (
 )
 
 from .config import Config
+from .storage import MessageStore
 
 config: Config
 
 # 运行时临时开关（重启后失效）
 _bridge_tg_to_qq_paused: bool = False
 _bridge_qq_to_tg_paused: bool = False
+
+message_store = MessageStore(get_plugin_data_dir() / "forwarded_messages.sqlite3")
 
 
 async def get_tg_bot() -> TGBot | None:
@@ -88,6 +97,35 @@ def _censor_text(text: str) -> str:
     return censored
 
 
+async def _remember_forwarded_message(
+    group_id: str | int,
+    message_id: int,
+    tg_chat_id: str | int,
+    tg_message_ids: list[int],
+) -> None:
+    await message_store.save(group_id, message_id, tg_chat_id, tg_message_ids)
+
+
+def _sticker_to_png(data: bytes) -> bytes | None:
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image.seek(0)
+            output = BytesIO()
+            image.convert("RGBA").save(output, format="PNG")
+            return output.getvalue()
+    except Exception as e:
+        logger.warning(f"转换 TG 贴纸失败: {e}")
+        return None
+
+
+def _tg_sticker_thumbnail_id(event: TGMessageEvent) -> str:
+    update = getattr(event, "telegram_model", None)
+    message = getattr(update, "message", None)
+    sticker = getattr(message, "sticker", None)
+    thumbnail = getattr(sticker, "thumbnail", None)
+    return getattr(thumbnail, "file_id", "")
+
+
 # ============================================================
 #  下载 TG 文件（走代理）
 # ============================================================
@@ -125,6 +163,13 @@ async def _tg_message_to_ob11(tg_bot: TGBot, event: TGMessageEvent) -> OB11Messa
     for seg in event.get_message():
         if seg.type == "text":
             segments.append(OB11Segment.text(_censor_text(seg.data.get("text", ""))))
+        elif seg.type == "url":
+            segments.append(OB11Segment.text(_censor_text(seg.data.get("text", ""))))
+        elif seg.type == "text_link":
+            text = seg.data.get("text", "")
+            url = seg.data.get("url", "")
+            linked_text = f"{text} ({url})" if url and text != url else text or url
+            segments.append(OB11Segment.text(_censor_text(linked_text)))
         elif seg.type == "photo":
             file_id = seg.data.get("file", "")
             if file_id:
@@ -139,8 +184,12 @@ async def _tg_message_to_ob11(tg_bot: TGBot, event: TGMessageEvent) -> OB11Messa
             file_id = seg.data.get("file", "")
             if file_id:
                 data = await _download_tg_file(tg_bot, file_id)
-                if data:
-                    segments.append(OB11Segment.image(data))
+                png_data = _sticker_to_png(data) if data else None
+                if not png_data and (thumbnail_id := _tg_sticker_thumbnail_id(event)):
+                    thumbnail = await _download_tg_file(tg_bot, thumbnail_id)
+                    png_data = _sticker_to_png(thumbnail) if thumbnail else None
+                if png_data:
+                    segments.append(OB11Segment.image(png_data))
                 else:
                     segments.append(OB11Segment.text("[贴纸]"))
             else:
@@ -162,6 +211,17 @@ async def _tg_message_to_ob11(tg_bot: TGBot, event: TGMessageEvent) -> OB11Messa
 # ============================================================
 #  OneBot V11 Message → TG Message
 # ============================================================
+def _is_gif_segment(seg: OB11Segment, file_info: dict, url: str) -> bool:
+    if seg.data.get("summary") == "[动画表情]":
+        return True
+    names = (
+        url,
+        str(seg.data.get("file", "")),
+        str(file_info.get("file_name", "")),
+    )
+    return any(re.search(r"\.gif(?:$|[?#])", name, re.IGNORECASE) for name in names)
+
+
 async def _ob11_message_to_tg(
     bot: OB11Bot, event: OB11MessageEvent
 ) -> tuple[str, list]:
@@ -176,7 +236,12 @@ async def _ob11_message_to_tg(
                 file_info = await bot.get_image(file=seg.data.get("file", ""))
                 url = file_info.get("url", "")
                 if url:
-                    file_segments.append(File.photo(url))
+                    file_type = (
+                        File.animation
+                        if _is_gif_segment(seg, file_info, url)
+                        else File.photo
+                    )
+                    file_segments.append(file_type(url))
                 else:
                     caption_parts.append("[图片]")
             except Exception as e:
@@ -208,37 +273,39 @@ async def _send_to_tg(
     caption: str,
     file_segments: list,
     mode: str,
-):
+) -> list[int]:
+    sent_message_ids: list[int] = []
     if file_segments:
         first_seg = file_segments[0]
         full_caption = f"{display_name}:\n{caption}" if caption else f"{display_name}:"
 
-        if len(file_segments) == 1:
+        try:
+            result = await tg_bot.send_to(
+                chat_id=chat_id,
+                message=TGMessage([first_seg]) + TGMessage([Entity.text(full_caption)]),
+            )
+            if message_id := getattr(result, "message_id", None):
+                sent_message_ids.append(message_id)
+        except Exception as e:
+            logger.error(f"[{mode}] 发送媒体到 TG 失败: {e}")
+
+        for seg in file_segments[1:]:
             try:
-                await tg_bot.send_to(
-                    chat_id=chat_id,
-                    message=TGMessage([first_seg])
-                    + TGMessage([Entity.text(full_caption)]),
-                )
+                result = await tg_bot.send_to(chat_id=chat_id, message=seg)
+                if message_id := getattr(result, "message_id", None):
+                    sent_message_ids.append(message_id)
             except Exception as e:
-                logger.error(f"[{mode}] 发送图片到 TG 失败: {e}")
-        else:
-            try:
-                await tg_bot.send_to(
-                    chat_id=chat_id,
-                    message=TGMessage([first_seg])
-                    + TGMessage([Entity.text(full_caption)]),
-                )
-                for seg in file_segments[1:]:
-                    await tg_bot.send_to(chat_id=chat_id, message=seg)
-            except Exception as e:
-                logger.error(f"[{mode}] 发送多张图片到 TG 失败: {e}")
+                logger.error(f"[{mode}] 发送媒体到 TG 失败: {e}")
     else:
         text = f"{display_name}:\n{caption}"
         try:
-            await tg_bot.send_message(chat_id=chat_id, text=text)
+            result = await tg_bot.send_message(chat_id=chat_id, text=text)
+            if message_id := getattr(result, "message_id", None):
+                sent_message_ids.append(message_id)
         except Exception as e:
             logger.error(f"[{mode}] 发送文本到 TG 失败: {e}")
+
+    return sent_message_ids
 
 
 # ============================================================
@@ -339,6 +406,30 @@ async def handle_tg_message(event: TGMessageEvent):
 
 
 # ============================================================
+#  QQ 群撤回：删除已转发的 TG 消息
+# ============================================================
+ob11_recall = on_notice(rule=is_type(OB11GroupRecallNoticeEvent))
+
+
+@ob11_recall.handle()
+async def handle_ob11_group_recall(event: OB11GroupRecallNoticeEvent):
+    forwarded = await message_store.get(event.group_id, event.message_id)
+    if not forwarded:
+        return
+
+    tg_bot = await get_tg_bot()
+    if tg_bot is None:
+        return
+
+    await message_store.delete(event.group_id, event.message_id)
+    for chat_id, message_id in forwarded:
+        try:
+            await tg_bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except Exception as e:
+            logger.error(f"删除已转发的 TG 消息失败 ({message_id}): {e}")
+
+
+# ============================================================
 #  OneBot 消息处理器（互通 + 转发模式）
 # ============================================================
 ob11_msg = on_message(rule=is_type(OB11MessageEvent), block=False)
@@ -363,13 +454,19 @@ async def handle_ob11_message(event: OB11MessageEvent):
         if is_group and group_id == str(config.onebot2tg_bridge_group_id):
             if not _bridge_qq_to_tg_paused:
                 caption, file_segments = await _ob11_message_to_tg(ob11_bot, event)
-                await _send_to_tg(
+                sent_message_ids = await _send_to_tg(
                     tg_bot,
                     config.onebot2tg_bridge_tg_chat_id,
                     display_name,
                     caption,
                     file_segments,
                     "互通",
+                )
+                await _remember_forwarded_message(
+                    group_id,
+                    event.message_id,
+                    config.onebot2tg_bridge_tg_chat_id,
+                    sent_message_ids,
                 )
             return
 
@@ -401,7 +498,7 @@ async def handle_ob11_message(event: OB11MessageEvent):
             source = f"[QQ] {display_name}"
 
         caption, file_segments = await _ob11_message_to_tg(ob11_bot, event)
-        await _send_to_tg(
+        sent_message_ids = await _send_to_tg(
             tg_bot,
             config.onebot2tg_forward_target_chat_id,
             source,
@@ -409,3 +506,10 @@ async def handle_ob11_message(event: OB11MessageEvent):
             file_segments,
             "转发",
         )
+        if is_group:
+            await _remember_forwarded_message(
+                group_id,
+                event.message_id,
+                config.onebot2tg_forward_target_chat_id,
+                sent_message_ids,
+            )
